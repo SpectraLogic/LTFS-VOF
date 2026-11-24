@@ -5,8 +5,9 @@ import (
 	"io"
 	. "ltfs-vof/tapehardware"
 	. "ltfs-vof/utils"
-	_ "modernc.org/sqlite"
 	"os"
+
+	_ "modernc.org/sqlite"
 )
 
 // THERE ARE THREE PLACES DATA CAN BE LOCATED
@@ -65,7 +66,7 @@ func (db *Database) RestoreAll() {
 			// load tape into drive
 			sn, exists := drive.SerialNumber()
 			if !exists {
-				db.logger.Fatal("Drive has not serial number:")
+				db.logger.Fatal("Unable to get drive serial number:")
 			}
 
 			db.logger.Event("Loading and Mounting tape: ", tape.Name(), " toDrive: ", sn)

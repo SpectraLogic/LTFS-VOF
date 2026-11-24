@@ -1,8 +1,6 @@
 // interface each tape library combination needs to adhere to
 package tapehardware
 
-import ()
-
 type TapeLibrary interface {
 	Audit() ([]TapeDrive, []TapeCartridge)
 	Load(TapeCartridge, TapeDrive) bool

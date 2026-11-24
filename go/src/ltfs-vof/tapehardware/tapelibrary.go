@@ -2,12 +2,13 @@ package tapehardware
 
 import (
 	"fmt"
-	"github.com/kbj/mtx"
 	"log"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+
+	"github.com/kbj/mtx"
 )
 
 // tape drive device info read from json file
@@ -203,6 +204,7 @@ func (rtd RealTapeDrive) SerialNumber() (string, bool) {
 
 	value, err := exec.Command("scsiinfo", "-s", rtd.driveInfo.Device).Output()
 	if err != nil {
+		println("Error when getting drive serial number:", value, err)
 		return "", false
 	}
 	sn := strings.ReplaceAll(string(value), "'", "")
