@@ -5,6 +5,7 @@ import (
 	"fmt"
 	. "ltfs-vof/utils"
 	"os"
+	"slices"
 )
 
 type TapeLibrarySimulator struct {
@@ -56,8 +57,9 @@ func NewTapeLibrarySimulator(tapeDirectory string, numDrives int, logger *Logger
 }
 
 // FUNCTIONS THAT IMPLEMENT THE TAPE LIBRARY INTERFACE
+// returns copies so callers that filter the lists (e.g. slices.DeleteFunc) cannot change the library's own lists
 func (t *TapeLibrarySimulator) Audit() ([]TapeDrive, []TapeCartridge) {
-	return t.drives, t.tapes
+	return slices.Clone(t.drives), slices.Clone(t.tapes)
 }
 func (t *TapeLibrarySimulator) Load(tape TapeCartridge, drive TapeDrive) error {
 	td := drive.(*TapeDriveSimulator)

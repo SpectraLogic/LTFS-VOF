@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -108,8 +109,10 @@ func (rtl *RealTapeLibrary) Print() {
 		fmt.Println("Slot: ", slot)
 	}
 }
+
+// returns copies so callers that filter the lists (e.g. slices.DeleteFunc) cannot change the library's own lists
 func (rtl *RealTapeLibrary) Audit() ([]TapeDrive, []TapeCartridge) {
-	return rtl.drives, rtl.cartridges
+	return slices.Clone(rtl.drives), slices.Clone(rtl.cartridges)
 }
 func (rtl *RealTapeLibrary) Load(cart1 TapeCartridge, drive1 TapeDrive) error {
 	// change to real cart and drives
