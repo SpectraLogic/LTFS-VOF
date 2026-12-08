@@ -59,22 +59,24 @@ func NewTapeLibrarySimulator(tapeDirectory string, numDrives int, logger *Logger
 func (t *TapeLibrarySimulator) Audit() ([]TapeDrive, []TapeCartridge) {
 	return t.drives, t.tapes
 }
-func (t *TapeLibrarySimulator) Load(tape TapeCartridge, drive TapeDrive) bool {
+func (t *TapeLibrarySimulator) Load(tape TapeCartridge, drive TapeDrive) error {
 	td := drive.(*TapeDriveSimulator)
 	if td.busy {
-		t.logger.Fatal("drive busy")
+		return fmt.Errorf("simulated drive %s is busy", td.name)
 	}
 	td.tape = tape.(*TapeCartridgeSimulator)
 	td.busy = true
-	return true
+	t.logger.Event("Simulated load: cartridge ", td.tape.Name(), " into ", td.name)
+	return nil
 }
-func (t *TapeLibrarySimulator) Unload(drive TapeDrive) bool {
+func (t *TapeLibrarySimulator) Unload(drive TapeDrive) error {
 	td := drive.(*TapeDriveSimulator)
 	if !td.busy {
-		return false
+		return fmt.Errorf("unload requested for simulated drive %s but it has no cartridge", td.name)
 	}
 	td.busy = false
-	return true
+	t.logger.Event("Simulated unload: ", td.name)
+	return nil
 }
 func NewTapeDriveSimulator(i int, tapeDirectory string, logger *Logger) *TapeDriveSimulator {
 	drive := TapeDriveSimulator{
@@ -85,8 +87,8 @@ func NewTapeDriveSimulator(i int, tapeDirectory string, logger *Logger) *TapeDri
 	}
 	return &drive
 }
-func (td *TapeDriveSimulator) SerialNumber() (string, bool) {
-	return td.name, true
+func (td *TapeDriveSimulator) SerialNumber() (string, error) {
+	return td.name, nil
 }
 func (td *TapeDriveSimulator) GetCart() (TapeCartridge, bool) {
 	if !td.busy {
@@ -95,16 +97,21 @@ func (td *TapeDriveSimulator) GetCart() (TapeCartridge, bool) {
 	return td.tape, true
 }
 
-func (td *TapeDriveSimulator) MountLTFS() (map[string]string, map[string]string, bool) {
+func (td *TapeDriveSimulator) MountLTFS() (map[string]string, map[string]string, error) {
 	if !td.busy {
-		td.logger.Fatal("drive not busy")
+		return nil, nil, fmt.Errorf("mount requested on simulated drive %s with no cartridge", td.name)
 	}
 	// tape directory is current directory + tape
 	tapeDirectory := td.tapeDirectory + td.tape.Name()
-	versionFiles, blockFiles := FindVersionAndBlockFiles(tapeDirectory)
-	return versionFiles, blockFiles, true
+	versionFiles, blockFiles, err := FindVersionAndBlockFiles(tapeDirectory)
+	if err != nil {
+		return nil, nil, fmt.Errorf("unable to scan simulated tape %s: %w", tapeDirectory, err)
+	}
+	td.logger.Event("Found ", len(versionFiles), " version files and ", len(blockFiles), " block files on simulated tape ", tapeDirectory)
+	return versionFiles, blockFiles, nil
 }
-func (td *TapeDriveSimulator) Unmount() {
+func (td *TapeDriveSimulator) Unmount() error {
+	return nil
 }
 func NewTapeCartridgeSimulator(i int, name string) *TapeCartridgeSimulator {
 	var cart TapeCartridgeSimulator

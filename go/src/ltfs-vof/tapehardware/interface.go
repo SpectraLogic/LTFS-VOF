@@ -3,14 +3,14 @@ package tapehardware
 
 type TapeLibrary interface {
 	Audit() ([]TapeDrive, []TapeCartridge)
-	Load(TapeCartridge, TapeDrive) bool
-	Unload(TapeDrive) bool
+	Load(TapeCartridge, TapeDrive) error
+	Unload(TapeDrive) error
 }
 type TapeDrive interface {
-	MountLTFS() (map[string]string, map[string]string, bool)
-	Unmount()
+	MountLTFS() (map[string]string, map[string]string, error)
+	Unmount() error
 	GetCart() (TapeCartridge, bool)
-	SerialNumber() (string, bool)
+	SerialNumber() (string, error)
 }
 type TapeCartridge interface {
 	Name() string

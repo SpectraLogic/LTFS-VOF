@@ -35,6 +35,9 @@ func NewDBManager(dbName, cacheDir, region string, clean, s3Enabled, versioned, 
 	if manager.db == nil {
 		logger.Fatal("Could not open db", err)
 	}
+	// use a single connection so concurrent drive goroutines queue for the database
+	// instead of failing with SQLITE_BUSY
+	manager.db.SetMaxOpenConns(1)
 
 	// remove and set up the db
 	if clean {
@@ -532,9 +535,10 @@ func (dbm *DBManager) getVersionsInRecord() []string {
 	var versions []string
 	var err error
 
+	// hold the lock until the rows are read; an open read keeps the SQLite file locked
 	dbm.lock()
+	defer dbm.unlock()
 	v, err := dbm.db.Query("SELECT versionid FROM versions WHERE inrecord = 1")
-	dbm.unlock()
 	if err != nil {
 		dbm.logger.Fatal("Could not read versions associated with in record", err)
 	}
@@ -556,13 +560,12 @@ func (dbm *DBManager) getVersionsNotCompleted(bucketkey string) []string {
 	var err error
 
 	sql := "SELECT versionid,completed FROM versions WHERE bucketkey = ?"
+	// hold the lock until the rows are read; an open read keeps the SQLite file locked
 	dbm.lock()
 	v, err := dbm.db.Query(sql, bucketkey)
-	dbm.unlock()
 	if err != nil {
 		dbm.logger.Fatal("Could not read versions associated with bucket and key", err)
 	}
-	defer v.Close()
 	for v.Next() {
 		var versionid string
 		var completed int
@@ -575,6 +578,8 @@ func (dbm *DBManager) getVersionsNotCompleted(bucketkey string) []string {
 			versions = append(versions, versionid)
 		}
 	}
+	v.Close()
+	dbm.unlock()
 
 	// sort the versions by oldest to newest
 	sort.Slice(versions, func(i, j int) bool {
@@ -793,9 +798,10 @@ func (dbm *DBManager) getTapesPacksTable() ([]string, []string) {
 	packids := []string{}
 
 	sql := "SELECT packid, tapeid FROM packs"
+	// hold the lock until the rows are read; an open read keeps the SQLite file locked
 	dbm.lock()
+	defer dbm.unlock()
 	p, err := dbm.db.Query(sql)
-	dbm.unlock()
 	if err != nil {
 		dbm.logger.Fatal("Could not read pack file ", err)
 	}

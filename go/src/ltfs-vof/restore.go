@@ -64,36 +64,39 @@ func (db *Database) RestoreAll() {
 		go func(tape TapeCartridge, drive TapeDrive) {
 
 			// load tape into drive
-			sn, exists := drive.SerialNumber()
-			if !exists {
-				db.logger.Fatal("Unable to get drive serial number:")
+			db.logger.Event("Restore: tape ", tape.Name(), " assigned to drive# ", driveNumber)
+			sn, err := drive.SerialNumber()
+			if err != nil {
+				db.logger.Fatal("Unable to get serial number of drive# ", driveNumber, " before loading tape ", tape.Name(), ": ", err)
 			}
 
 			db.logger.Event("Loading and Mounting tape: ", tape.Name(), " toDrive: ", sn)
-			status := db.library.Load(tape, drive)
-			// if unable to load tape
-			if !status {
-				db.logger.Fatal("Failed to load tape drive: ", sn)
+			if err := db.library.Load(tape, drive); err != nil {
+				db.logger.Fatal("Failed to load tape ", tape.Name(), " into drive ", sn, ": ", err)
 			}
 
 			// mount the tape for LTFS get the pack files witht their full paths
-			_, packFilePaths, status := drive.MountLTFS()
-			if !status {
-				db.logger.Fatal("Failed to mount LTFS tape drive: ", sn)
+			_, packFilePaths, err := drive.MountLTFS()
+			if err != nil {
+				db.logger.Fatal("Failed to mount LTFS for tape ", tape.Name(), " in drive ", sn, ": ", err)
 			}
+			db.logger.Event("Tape ", tape.Name(), " has ", len(packFilePaths), " pack files on tape, database expects ", len(packsOrder[tape.Name()]))
 
 			// now read each pack from oldest to newest
 			for _, pack := range packsOrder[tape.Name()] {
-				fmt.Println("Tape Name: ", tape.Name(), "Pack: ", pack, " Processing Pack: ", packFilePaths[pack])
+				packPath, found := packFilePaths[pack]
+				if !found {
+					db.logger.Fatal("Pack ", pack, " is listed in the database for tape ", tape.Name(), " but no ", pack, ".blk file was found on the mounted tape")
+				}
+				fmt.Println("Tape Name: ", tape.Name(), "Pack: ", pack, " Processing Pack: ", packPath)
 				// open the pack file
-				db.logger.Event("Open Pack File: ", packFilePaths[pack])
+				db.logger.Event("Open Pack File: ", packPath)
 
-				file, err := os.Open(packFilePaths[pack])
+				file, err := os.Open(packPath)
 				if err != nil {
-					db.logger.Fatal("Unable to get open pack file: ", packFilePaths[pack])
+					db.logger.Fatal("Unable to open pack file: ", packPath, ": ", err)
 				}
 				db.logger.Event("Reading Pack, drive: ", sn, "  tape: ", tape.Name(), " pack: ", pack)
-				defer file.Close()
 				for {
 					// get current location in file
 					offset := db.currentFileLocation(file)
@@ -131,10 +134,17 @@ func (db *Database) RestoreAll() {
 						db.logger.Fatal("TLV not of BLOCK or PACKLIST type")
 					}
 				}
+				// close now, not at goroutine exit, so the LTFS mount is not busy when unmounting
+				file.Close()
+				db.logger.Event("Finished pack ", pack, " on tape ", tape.Name())
 			}
 			db.logger.Event("Dismounting and Unloading tape: ", tape.Name(), " toDrive: ", sn)
-			drive.Unmount()
-			db.library.Unload(drive)
+			if err := drive.Unmount(); err != nil {
+				db.logger.Fatal("Failed to unmount tape ", tape.Name(), " from drive ", sn, ": ", err)
+			}
+			if err := db.library.Unload(drive); err != nil {
+				db.logger.Fatal("Failed to unload tape ", tape.Name(), " from drive ", sn, ": ", err)
+			}
 			// release the drive and notify the channel
 			driveReserve.Release(driveNumber)
 			tapeCompleteChannel <- true

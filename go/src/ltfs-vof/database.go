@@ -74,9 +74,8 @@ func (db *Database) GetVersionFiles() {
 		drive := drives[driveNumber]
 
 		// load the cart into the drive
-		status := db.library.Load(cart, drive)
-		if !status {
-			db.logger.Fatal("Failed to load tape")
+		if err := db.library.Load(cart, drive); err != nil {
+			db.logger.Fatal("Failed to load tape ", cart.Name(), " into drive# ", driveNumber, ": ", err)
 		}
 
 		// use go routine to keep all drives busy
@@ -91,14 +90,14 @@ func (db *Database) GetVersionFiles() {
 }
 func (db *Database) readVersionFiles(drive TapeDrive, driveNumber int, tape TapeCartridge, completeChannel chan bool, driveReserve *Resource) {
 	// mount LTFS on the tape
-	sn, exists := drive.SerialNumber()
-	if !exists {
-		db.logger.Fatal("Unable to get drive serial number")
+	sn, err := drive.SerialNumber()
+	if err != nil {
+		db.logger.Fatal("Unable to get serial number of drive# ", driveNumber, " holding tape ", tape.Name(), ": ", err)
 	}
 	db.logger.Event("Mounting Tape with LTFS", tape.Name(), " into Drive ", sn)
-	versionFiles, blockFiles, status := drive.MountLTFS()
-	if !status {
-		db.logger.Fatal("Failed to mount tape")
+	versionFiles, blockFiles, err := drive.MountLTFS()
+	if err != nil {
+		db.logger.Fatal("Failed to mount LTFS for tape ", tape.Name(), " in drive ", sn, ": ", err)
 	}
 	for key, path := range versionFiles {
 
@@ -106,20 +105,21 @@ func (db *Database) readVersionFiles(drive TapeDrive, driveNumber int, tape Tape
 		db.logger.Event("Found Version File", key, " Path: ", path)
 		sourceFile, err := os.Open(path)
 		if err != nil {
-			db.logger.Fatal("unable to open version file: ", path)
+			db.logger.Fatal("unable to open version file: ", path, ": ", err)
 		}
-		defer sourceFile.Close()
 		// create the version cache file which is the base name of the version file
 		cacheFileName := DEFAULT_VERSION_CACHE + "/" + key
 		db.logger.Event("Cache File Name: ", key)
 		cacheFile, err := os.Create(cacheFileName)
 		if err != nil {
-			db.logger.Fatal("unable to create version cache file", cacheFile)
+			db.logger.Fatal("unable to create version cache file ", cacheFileName, ": ", err)
 		}
-		defer cacheFile.Close()
 		// copy the version file to the version cache file
 		db.logger.Event("Copy Version File", path, " File: ", cacheFileName)
 		_, err = io.Copy(cacheFile, sourceFile)
+		// close now, not at function exit, so the LTFS mount is not busy when unmounting
+		sourceFile.Close()
+		cacheFile.Close()
 		fmt.Println("Copy Version File", path, " File: ", cacheFileName)
 		if err != nil {
 			db.logger.Fatal("unable to copy version file to version cache file", err)
@@ -133,8 +133,12 @@ func (db *Database) readVersionFiles(drive TapeDrive, driveNumber int, tape Tape
 	}
 	// unmount and unload the drive
 	db.logger.Event("dismounting and unloading tape", tape.Name(), " from Drive ", sn)
-	drive.Unmount()
-	db.library.Unload(drive)
+	if err := drive.Unmount(); err != nil {
+		db.logger.Fatal("Failed to unmount tape ", tape.Name(), " from drive ", sn, ": ", err)
+	}
+	if err := db.library.Unload(drive); err != nil {
+		db.logger.Fatal("Failed to unload tape ", tape.Name(), " from drive ", sn, ": ", err)
+	}
 
 	// free up the resource and post to the complete channel
 	if driveReserve != nil {

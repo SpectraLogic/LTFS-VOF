@@ -1,12 +1,16 @@
 package tapehardware
 
 import (
+	"errors"
 	"fmt"
 	"log"
+	. "ltfs-vof/utils"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"time"
 
 	"github.com/kbj/mtx"
 )
@@ -22,20 +26,23 @@ type RealTapeLibrary struct {
 	mtx        *mtx.Changer
 	drives     []TapeDrive
 	cartridges []TapeCartridge
+	logger     *Logger
 }
 
-func NewRealTapeLibrary(libraryDevice string, tapeDevices map[int]*TapeDriveDevice) *RealTapeLibrary {
+func NewRealTapeLibrary(libraryDevice string, tapeDevices map[int]*TapeDriveDevice, logger *Logger) *RealTapeLibrary {
 
 	// create the drives
 	var rtl RealTapeLibrary
+	rtl.logger = logger
 
 	// initialize mtx
 	rtl.mtx = mtx.NewChanger(NewSpectraChanger(libraryDevice))
+	logger.Event("Library device: ", libraryDevice)
 
 	// find cartridges in drives
 	drives, err := rtl.mtx.Drives()
 	if err != nil {
-		log.Fatal("Unable to get drive info: ", err)
+		logger.Fatal("Unable to get drive info from library ", libraryDevice, ": ", err)
 	}
 	// see if drives have cartridges in them
 	for d, drive := range drives {
@@ -43,24 +50,44 @@ func NewRealTapeLibrary(libraryDevice string, tapeDevices map[int]*TapeDriveDevi
 		// if it then create a cartridge, assign it a home cell and put it on the cartridge list
 		var cartridge *RealTapeCartridge
 		if drive.Type == mtx.DataTransferSlot && drive.Vol != nil {
-			slot := rtl.findFreeSlot()
-			rtl.cartridges = append(rtl.cartridges, NewRealTapeCartridge(slot, mtx.DataTransferSlot, drive.Vol.Serial))
+			// return it to the slot it was loaded from if the library reports one
+			slot := drive.Vol.Home
+			if slot <= 0 {
+				slot = rtl.findFreeSlot()
+				logger.Event("Cartridge ", drive.Vol.Serial, " in mtx drive ", drive.Num, " has no home slot reported, will return it to free slot ", slot)
+			}
+			cartridge = NewRealTapeCartridge(slot, mtx.DataTransferSlot, drive.Vol.Serial)
+			rtl.cartridges = append(rtl.cartridges, cartridge)
 		}
 
-		// create the drive, unmount it and then put it on list
-		thisDrive = NewRealTapeDrive(d, drive.Num, cartridge, tapeDevices[d])
-		thisDrive.Unmount()
+		// every drive the library reports must have an entry in the config file
+		info, ok := tapeDevices[d]
+		if !ok || info == nil {
+			logger.Fatal("Library reports drive ", d, " (mtx drive ", drive.Num, ") but the config file has no TapeDevices entry \"", d, "\"")
+		}
+		volser := "none"
+		if cartridge != nil {
+			volser = cartridge.Name()
+		}
+		logger.Event("Drive ", d, ": mtx drive ", drive.Num, "  device ", info.Device, "  mountpoint ", info.MountPoint, "  cartridge ", volser)
+
+		// create the drive, unmount it (cleans up an ltfs left running by an earlier run) and then put it on list
+		thisDrive = NewRealTapeDrive(d, drive.Num, cartridge, info, logger)
+		if err := thisDrive.Unmount(); err != nil {
+			logger.Fatal("Drive ", d, " could not be released at startup: ", err)
+		}
 		rtl.drives = append(rtl.drives, thisDrive)
 	}
 
 	// find cartridges in slots
 	slots, err := rtl.mtx.Slots()
 	if err != nil {
-		log.Fatal("Unable to get cartridge info: ", err)
+		logger.Fatal("Unable to get cartridge info from library ", libraryDevice, ": ", err)
 	}
 	for _, slot := range slots {
 		if slot.Type == mtx.StorageSlot && slot.Vol != nil {
 			rtl.cartridges = append(rtl.cartridges, NewRealTapeCartridge(slot.Num, slot.Type, slot.Vol.Serial))
+			logger.Event("Cartridge ", slot.Vol.Serial, " in slot ", slot.Num)
 		}
 	}
 	return &rtl
@@ -84,7 +111,7 @@ func (rtl *RealTapeLibrary) Print() {
 func (rtl *RealTapeLibrary) Audit() ([]TapeDrive, []TapeCartridge) {
 	return rtl.drives, rtl.cartridges
 }
-func (rtl *RealTapeLibrary) Load(cart1 TapeCartridge, drive1 TapeDrive) bool {
+func (rtl *RealTapeLibrary) Load(cart1 TapeCartridge, drive1 TapeDrive) error {
 	// change to real cart and drives
 	cart := cart1.(*RealTapeCartridge)
 	drive := drive1.(*RealTapeDrive)
@@ -92,46 +119,56 @@ func (rtl *RealTapeLibrary) Load(cart1 TapeCartridge, drive1 TapeDrive) bool {
 	// get cart and drive slots and perform load
 	cartSlot := cart.GetSlot()
 	driveSlot := drive.GetSlot()
-	rtl.mtx.Load(cartSlot, driveSlot)
+	rtl.logger.Event("mtx load: cartridge ", cart.Name(), " from slot ", cartSlot, " into mtx drive ", driveSlot, " (", drive.Device(), ")")
+	if err := rtl.mtx.Load(cartSlot, driveSlot); err != nil {
+		return fmt.Errorf("mtx load of cartridge %s from slot %d into mtx drive %d (%s) failed: %w",
+			cart.Name(), cartSlot, driveSlot, drive.Device(), err)
+	}
+	rtl.logger.Event("mtx load complete: cartridge ", cart.Name(), " in mtx drive ", driveSlot)
 
 	// update drive cartridge held
 	drive.SetCart(cart)
 
-	return true
+	return nil
 }
-func (rtl *RealTapeLibrary) Unload(drive1 TapeDrive) bool {
+func (rtl *RealTapeLibrary) Unload(drive1 TapeDrive) error {
 	// change to real cart and drives
 	drive := drive1.(*RealTapeDrive)
 
 	// get slot from cartridge in drive
 	cart1, exists := drive.GetCart()
 	if !exists {
-		log.Fatal("Unloading a drive without a cartidge")
+		return fmt.Errorf("unload requested for mtx drive %d (%s) but it has no cartridge", drive.GetSlot(), drive.Device())
 	}
 	cart := cart1.(*RealTapeCartridge)
 	// get cartridge and drive slot
 	cartSlot := cart.GetSlot()
 	driveSlot := drive.GetSlot()
 
-	rtl.mtx.Unload(cartSlot, driveSlot)
+	rtl.logger.Event("mtx unload: cartridge ", cart.Name(), " from mtx drive ", driveSlot, " (", drive.Device(), ") to slot ", cartSlot)
+	if err := rtl.mtx.Unload(cartSlot, driveSlot); err != nil {
+		return fmt.Errorf("mtx unload of cartridge %s from mtx drive %d (%s) to slot %d failed: %w",
+			cart.Name(), driveSlot, drive.Device(), cartSlot, err)
+	}
+	rtl.logger.Event("mtx unload complete: cartridge ", cart.Name(), " in slot ", cartSlot)
 
 	// set drive to no cartridge
-	drive.SetCart(nil)
-	return true
+	drive.ClearCart()
+	return nil
 }
 
 // find first free slot
 func (rtl *RealTapeLibrary) findFreeSlot() int {
 	slots, err := rtl.mtx.Slots()
 	if err != nil {
-		log.Fatal("Unable to get cartridge info: ", err)
+		rtl.logger.Fatal("Unable to get cartridge info: ", err)
 	}
 	for _, s := range slots {
 		if s.Vol == nil {
 			return s.Num
 		}
 	}
-	log.Fatal("No slots available")
+	rtl.logger.Fatal("No free slots available to return a cartridge found in a drive")
 	return 0
 }
 
@@ -142,13 +179,15 @@ type RealTapeDrive struct {
 	driveInfo       *TapeDriveDevice
 	cartridge       *RealTapeCartridge
 	cartridgeExists bool
+	logger          *Logger
 }
 
-func NewRealTapeDrive(id, slot int, cartridge *RealTapeCartridge, info *TapeDriveDevice) *RealTapeDrive {
+func NewRealTapeDrive(id, slot int, cartridge *RealTapeCartridge, info *TapeDriveDevice, logger *Logger) *RealTapeDrive {
 	var rtd RealTapeDrive
 	rtd.id = id
 	rtd.slot = slot
 	rtd.driveInfo = info
+	rtd.logger = logger
 	if cartridge != nil {
 		rtd.cartridgeExists = true
 		rtd.cartridge = cartridge
@@ -176,48 +215,186 @@ func (rtd *RealTapeDrive) SetCart(cart *RealTapeCartridge) {
 }
 func (rtd *RealTapeDrive) ClearCart() {
 	rtd.cartridgeExists = false
+	rtd.cartridge = nil
 }
 
-// returns the mountpoint, and a map of
-func (rtd RealTapeDrive) MountLTFS() (map[string]string, map[string]string, bool) {
-	// unmount drive prior to doing mount, if it isn't mounted unmount will fail but no big deal
-	rtd.Unmount()
+// returns the version files and block files found on the tape
+func (rtd RealTapeDrive) MountLTFS() (map[string]string, map[string]string, error) {
+	// make sure nothing is mounted on the mount point and no ltfs still holds the device
+	if err := rtd.Unmount(); err != nil {
+		return nil, nil, err
+	}
 	devname := fmt.Sprintf("devname=%s", rtd.driveInfo.Device)
 
+	rtd.logger.Event("Running: ltfs -o ", devname, " ", rtd.driveInfo.MountPoint)
 	out, err := exec.Command("ltfs", "-o", devname, rtd.driveInfo.MountPoint).CombinedOutput()
 	if err != nil {
-		fmt.Printf("Error mounting LTFS: device=%q mountpoint=%q err=%v output=%q\n",
+		return nil, nil, fmt.Errorf("ltfs mount of %s on %s failed: %w\nltfs output:\n%s",
 			rtd.driveInfo.Device, rtd.driveInfo.MountPoint, err, strings.TrimSpace(string(out)))
-		return nil, nil, false
 	}
-	vfiles, bfiles := FindVersionAndBlockFiles(rtd.driveInfo.MountPoint)
-	return vfiles, bfiles, true
+	rtd.logger.Event("ltfs mount of ", rtd.driveInfo.Device, " on ", rtd.driveInfo.MountPoint, " succeeded, output:\n", strings.TrimSpace(string(out)))
+
+	vfiles, bfiles, err := FindVersionAndBlockFiles(rtd.driveInfo.MountPoint)
+	if err != nil {
+		return nil, nil, fmt.Errorf("unable to scan %s after mounting %s: %w", rtd.driveInfo.MountPoint, rtd.driveInfo.Device, err)
+	}
+	rtd.logger.Event("Found ", len(vfiles), " version files and ", len(bfiles), " block files on ", rtd.driveInfo.MountPoint)
+	return vfiles, bfiles, nil
 }
 
-// umounts the mount point
-func (rtd RealTapeDrive) Unmount() {
-	exec.Command("umount", rtd.driveInfo.MountPoint).Output()
+// how long to wait for ltfs to write its index and exit after umount
+const ltfsExitTimeout = 10 * time.Minute
+const ltfsPollInterval = 5 * time.Second
+
+// Unmount unmounts the mount point and waits until the ltfs process for this drive
+// has exited, so the drive is free for mtx and scsiinfo. umount of a FUSE mount
+// returns before ltfs has finished writing the index and released the drive.
+// Returns nil right away if nothing is mounted and no ltfs is running for the drive.
+func (rtd RealTapeDrive) Unmount() error {
+	mountPoint := rtd.driveInfo.MountPoint
+	device := rtd.driveInfo.Device
+	start := time.Now()
+	attempt := 0
+	for {
+		mounted := isMounted(mountPoint)
+		pids := ltfsPidsForDevice(device)
+		if !mounted && len(pids) == 0 {
+			if attempt > 0 {
+				rtd.logger.Event("Drive ", rtd.id, " (", device, ") released after ", time.Since(start).Round(time.Second))
+			}
+			return nil
+		}
+		attempt++
+		if mounted {
+			out, err := exec.Command("umount", mountPoint).CombinedOutput()
+			if err != nil {
+				rtd.logger.Event("umount ", mountPoint, " attempt ", attempt, " returned: ", err, " output: ", strings.TrimSpace(string(out)))
+			} else {
+				rtd.logger.Event("umount ", mountPoint, " succeeded, waiting for ltfs to exit")
+			}
+		} else {
+			rtd.logger.Event("Waiting for ltfs (pids ", pids, ") on ", device, " to exit, ", time.Since(start).Round(time.Second), " elapsed")
+		}
+		if time.Since(start) > ltfsExitTimeout {
+			return fmt.Errorf("drive %d (%s) still busy after %s: mounted on %s=%v, ltfs pids=%v, processes holding device: %s",
+				rtd.id, device, ltfsExitTimeout, mountPoint, mounted, pids, deviceHolders(device))
+		}
+		time.Sleep(ltfsPollInterval)
+	}
+}
+
+// isMounted reports whether mountPoint appears in /proc/mounts
+func isMounted(mountPoint string) bool {
+	data, err := os.ReadFile("/proc/mounts")
+	if err != nil {
+		return false
+	}
+	target := filepath.Clean(mountPoint)
+	for _, line := range strings.Split(string(data), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) >= 2 && fields[1] == target {
+			return true
+		}
+	}
+	return false
+}
+
+// ltfsPidsForDevice returns the pids of ltfs processes started with devname=<device>
+func ltfsPidsForDevice(device string) []int {
+	var pids []int
+	entries, err := os.ReadDir("/proc")
+	if err != nil {
+		return nil
+	}
+	want := "devname=" + device
+	for _, e := range entries {
+		pid, err := strconv.Atoi(e.Name())
+		if err != nil {
+			continue
+		}
+		cmdline, err := os.ReadFile(filepath.Join("/proc", e.Name(), "cmdline"))
+		if err != nil {
+			continue
+		}
+		args := strings.Split(string(cmdline), "\x00")
+		if len(args) == 0 || filepath.Base(args[0]) != "ltfs" {
+			continue
+		}
+		for _, a := range args {
+			if a == want {
+				pids = append(pids, pid)
+				break
+			}
+		}
+	}
+	return pids
+}
+
+// deviceHolders lists processes that have the device open (like fuser), for error messages
+func deviceHolders(device string) string {
+	var holders []string
+	entries, err := os.ReadDir("/proc")
+	if err != nil {
+		return "unknown"
+	}
+	for _, e := range entries {
+		if _, err := strconv.Atoi(e.Name()); err != nil {
+			continue
+		}
+		fdDir := filepath.Join("/proc", e.Name(), "fd")
+		fds, err := os.ReadDir(fdDir)
+		if err != nil {
+			continue
+		}
+		for _, fd := range fds {
+			link, err := os.Readlink(filepath.Join(fdDir, fd.Name()))
+			if err == nil && link == device {
+				comm, _ := os.ReadFile(filepath.Join("/proc", e.Name(), "comm"))
+				holders = append(holders, fmt.Sprintf("%s(pid %s)", strings.TrimSpace(string(comm)), e.Name()))
+				break
+			}
+		}
+	}
+	if len(holders) == 0 {
+		return "none found"
+	}
+	return strings.Join(holders, ", ")
 }
 func (rtd RealTapeDrive) Device() string {
 	return rtd.driveInfo.Device
 }
-func (rtd RealTapeDrive) SerialNumber() (string, bool) {
 
-	value, err := exec.Command("scsiinfo", "-s", rtd.driveInfo.Device).Output()
-	if err != nil {
+const serialRetries = 5
+const serialRetryDelay = 10 * time.Second
+
+func (rtd RealTapeDrive) SerialNumber() (string, error) {
+	var lastErr error
+	for attempt := 1; attempt <= serialRetries; attempt++ {
+		value, err := exec.Command("scsiinfo", "-s", rtd.driveInfo.Device).Output()
+		if err == nil {
+			sn := strings.ReplaceAll(string(value), "'", "")
+			sn = strings.ReplaceAll(sn, "Serial Number", "")
+			sn = strings.ReplaceAll(sn, "\n", "")
+			rtd.logger.Event("Drive ", rtd.id, " (", rtd.driveInfo.Device, ") serial number: ", sn)
+			return sn, nil
+		}
 		stderr := ""
-		if exitErr, ok := err.(*exec.ExitError); ok {
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) {
 			stderr = strings.TrimSpace(string(exitErr.Stderr))
 		}
-		fmt.Printf("Error when getting drive serial number: device=%q err=%v stdout=%q stderr=%q\n",
-			rtd.driveInfo.Device, err, strings.TrimSpace(string(value)), stderr)
-		return "", false
+		lastErr = fmt.Errorf("scsiinfo -s %s failed: %w (stdout: %q, stderr: %q, processes holding device: %s)",
+			rtd.driveInfo.Device, err, strings.TrimSpace(string(value)), stderr, deviceHolders(rtd.driveInfo.Device))
+		// only a busy device is worth retrying
+		if !strings.Contains(stderr, "busy") {
+			break
+		}
+		rtd.logger.Event("Drive ", rtd.id, " serial number attempt ", attempt, " of ", serialRetries, " failed: ", lastErr)
+		if attempt < serialRetries {
+			time.Sleep(serialRetryDelay)
+		}
 	}
-	sn := strings.ReplaceAll(string(value), "'", "")
-	sn = strings.ReplaceAll(sn, "Serial Number", "")
-	sn = strings.ReplaceAll(sn, "\n", "")
-
-	return sn, true
+	return "", lastErr
 }
 
 //**** REAL TAPE CARTRIDGE ********
@@ -273,6 +450,15 @@ func (c *Changer) Do(args ...string) ([]byte, error) {
 	default:
 		log.Fatal("Invalid number of args")
 	}
+	// include mtx's stderr in the error so the reason for a failed move is not lost
+	if err != nil {
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) && len(exitErr.Stderr) > 0 {
+			err = fmt.Errorf("mtx -f %s %s: %w: %s", c.device, strings.Join(args, " "), err, strings.TrimSpace(string(exitErr.Stderr)))
+		} else {
+			err = fmt.Errorf("mtx -f %s %s: %w", c.device, strings.Join(args, " "), err)
+		}
+	}
 	return returnValue, err
 }
 
@@ -282,7 +468,7 @@ func (c *Changer) Do(args ...string) ([]byte, error) {
 const VersionSuffix = ".ver"
 const BlockSuffix = ".blk"
 
-func FindVersionAndBlockFiles(mountPoint string) (versionFiles, blockFiles map[string]string) {
+func FindVersionAndBlockFiles(mountPoint string) (versionFiles, blockFiles map[string]string, walkErr error) {
 	path := mountPoint
 	versionFiles = make(map[string]string)
 	blockFiles = make(map[string]string)
@@ -319,8 +505,5 @@ func FindVersionAndBlockFiles(mountPoint string) (versionFiles, blockFiles map[s
 		return nil
 	})
 
-	if err != nil {
-		fmt.Println("Error:", err)
-	}
-	return versionFiles, blockFiles
+	return versionFiles, blockFiles, err
 }

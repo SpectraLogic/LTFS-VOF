@@ -97,7 +97,7 @@ func main() {
 
 	// run a verification of the config file
 	if *verify {
-		library := NewRealTapeLibrary(config.LibraryDevice, config.TapeDriveDevices)
+		library := NewRealTapeLibrary(config.LibraryDevice, config.TapeDriveDevices, logger)
 		fmt.Println("\n\nLibrary: ", config.LibraryDevice)
 		tapeDrives, tapeCartridges := library.Audit()
 
@@ -110,10 +110,10 @@ func main() {
 		drivePathFailure := false
 		for d, td := range tapeDrives {
 			// if does not exist on data path then exit
-			sn, exists := td.SerialNumber()
-			if !exists {
+			sn, err := td.SerialNumber()
+			if err != nil {
 				drivePathFailure = true
-				logger.Event("Device Path did not see drive: ", d)
+				logger.Event("Device Path did not see drive: ", d, ": ", err)
 				continue
 			}
 			cart, _ := td.GetCart()
@@ -133,7 +133,7 @@ func main() {
 	if *simulate {
 		library = NewTapeLibrarySimulator(SIMULATION_FILES, *simDrives, logger)
 	} else {
-		library = NewRealTapeLibrary(config.LibraryDevice, config.TapeDriveDevices)
+		library = NewRealTapeLibrary(config.LibraryDevice, config.TapeDriveDevices, logger)
 	}
 	dbManager := NewDBManager(DEFAULT_DB, DEFAULT_BLOCK_CACHE, *region, *clean, *s3, *versioned, *simulate, logger)
 	db := NewDatabase(DEFAULT_VERSION_CACHE, dbManager, library, logger)
