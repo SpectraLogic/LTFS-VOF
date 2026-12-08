@@ -184,9 +184,10 @@ func (rtd RealTapeDrive) MountLTFS() (map[string]string, map[string]string, bool
 	rtd.Unmount()
 	devname := fmt.Sprintf("devname=%s", rtd.driveInfo.Device)
 
-	_, err := exec.Command("ltfs", "-o", devname, rtd.driveInfo.MountPoint).Output()
+	out, err := exec.Command("ltfs", "-o", devname, rtd.driveInfo.MountPoint).CombinedOutput()
 	if err != nil {
-		println(err)
+		fmt.Printf("Error mounting LTFS: device=%q mountpoint=%q err=%v output=%q\n",
+			rtd.driveInfo.Device, rtd.driveInfo.MountPoint, err, strings.TrimSpace(string(out)))
 		return nil, nil, false
 	}
 	vfiles, bfiles := FindVersionAndBlockFiles(rtd.driveInfo.MountPoint)
@@ -204,7 +205,12 @@ func (rtd RealTapeDrive) SerialNumber() (string, bool) {
 
 	value, err := exec.Command("scsiinfo", "-s", rtd.driveInfo.Device).Output()
 	if err != nil {
-		println("Error when getting drive serial number:", value, err)
+		stderr := ""
+		if exitErr, ok := err.(*exec.ExitError); ok {
+			stderr = strings.TrimSpace(string(exitErr.Stderr))
+		}
+		fmt.Printf("Error when getting drive serial number: device=%q err=%v stdout=%q stderr=%q\n",
+			rtd.driveInfo.Device, err, strings.TrimSpace(string(value)), stderr)
 		return "", false
 	}
 	sn := strings.ReplaceAll(string(value), "'", "")
